@@ -9,7 +9,7 @@ Universal instruction file untuk semua Autonomous AI Coding Agents (Gemini, Clau
 - **App**: Mobile AI Productivity Tracker & Smart Alarm.
 - **Frontend**: React Native, Expo SDK 54, Expo Router v6, TypeScript, NativeWind v4, Zustand.
 - **Backend**: PocketBase 0.40.4 (Docker image `ghcr.io/muchobien/pocketbase:0.40.4`), Cloudflare Tunnel, Google Gemini API Proxy (`pb_hooks/ai_proxy.pb.js`). SDK aplikasi `pocketbase@0.26.9` — sudah diverifikasi identik perilakunya melawan server 0.26.6 dan 0.40.4.
-- **Target Deployment**: Backend di-deploy ke **Google Cloud Platform (GCP)** via branch `main`.
+- **Target Deployment**: Backend di-deploy ke **VM OCI** (container PocketBase di `127.0.0.1:8090`, domain `api.elarisnoir.my.id` lewat Cloudflare Tunnel) dari branch `main`. Jalur GCP/Pub-Sub sudah dihentikan 12 Des 2026; lihat `.github/workflows/deploy.yml`.
 
 ---
 
