@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# ARSIP: sejak 12 Des 2026 tidak ada lagi bucket GCS yang perlu diisi relay ini.
+# Jalur backup yang hidup: tools/backup/pickertime-pb-backup-local.sh di VM OCI.
 # Ambil backup PocketBase dari antrean Pub/Sub dan simpan ke bucket GCS.
 # Dijalankan di agentic-watchdog-vm (satu-satunya VM dengan scope cloud-platform).
 # Pesan hanya di-ack setelah objek terverifikasi ada di bucket, jadi kegagalan

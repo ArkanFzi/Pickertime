@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# ARSIP: sejak 12 Des 2026 deploy berjalan lewat SSH ke OCI (lihat
+# .github/workflows/deploy.yml dan tools/deploy/oci-deploy.sh). VM GCP yang dulu
+# menarik perintah dari Pub/Sub sudah dihapus.
 # Terbitkan perintah deploy ke antrean VM, lalu tunggu hasilnya.
 # Dipakai oleh .github/workflows/deploy.yml (di GHA) dan bisa dijalankan manual dari
 # laptop dengan kredensial ADC yang sama.

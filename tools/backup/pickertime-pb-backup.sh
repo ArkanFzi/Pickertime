@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# ARSIP: sejak 12 Des 2026 backup harian dijalankan di OCI lewat
+# tools/backup/pickertime-pb-backup-local.sh (tanpa Pub/Sub, tanpa GCS).
+# Skrip ini ditinggalkan sebagai catatan jalur lama di VM GCP yang sudah dihapus.
 # Backup konsisten PocketBase Pickertime.
 # Snapshot dibuat lewat API /api/backups (SQLite online backup), bukan cp/cold copy,
 # supaya data.db tidak tertangkap dalam keadaan setengah ditulis.
