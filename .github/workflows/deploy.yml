@@ -1,15 +1,20 @@
 name: Deploy backend PocketBase
 
-# Jalur produksi `main`. Kenapa bukan SSH: VM PocketBase (hermes-openclaw-vm) memakai
-# kunci SSH metadata lama tanpa OS Login, jadi service account CI tidak punya jalur
-# login. Arahnya dibalik — workflow ini hanya menerbitkan perintah ke Pub/Sub, lalu
-# agen root di VM yang menariknya, memasang, restart, dan membalas hasil.
-# Kredensial superuser PocketBase tidak pernah keluar dari VM.
+# Jalur produksi `main` sejak 12 Des 2026: satu container PocketBase di VM OCI
+# (`127.0.0.1:8090`) di balik Cloudflare Tunnel, domain `api.elarisnoir.my.id`.
 #
-# Gerbang masuknya: `main` dilindungi branch protection dengan required checks
-# `Type-check` + `Skema PocketBase + hook AI` dan `enforce_admins=true`, jadi setiap
-# commit yang sampai ke sini sudah lewat keduanya lewat PR yang di-merge.
-# Lihat TODO.md M3/M4 dan tools/deploy/pickertime-pb-agent.sh.
+# Kenapa berubah dari Pub/Sub: jalur lama menerbitkan perintah ke topic, lalu agen root
+# di `hermes-openclaw-vm` yang memasangnya. VM itu dihapus bersama project GCP-nya, jadi
+# tidak ada lagi yang menarik perintah. Yang dikirim sekarang adalah berkas
+# `pb_hooks/` + `pb_migrations/` dari checkout, lewat SSH, ke satu host yang dipegang
+# sendiri — tidak ada WIF, tidak ada service account, tidak ada bucket.
+#
+# Rollback = jalankan workflow ini pada commit sebelumnya (`workflow_dispatch` + `ref`).
+# Migrasi PocketBase bersifat maju saja; mengembalikan berkas tidak membatalkan migrasi
+# yang sudah terlanjur diterapkan.
+#
+# Gerbang masuknya tetap sama: `main` dilindungi branch protection dengan required checks
+# `Type-check` + `Skema PocketBase + hook AI` dan `enforce_admins=true`.
 
 on:
   push:
@@ -18,64 +23,154 @@ on:
       - 'pb_hooks/**'
       - 'pb_migrations/**'
       - 'tools/deploy/**'
+      - 'tools/backup/pickertime-pb-backup-local.sh'
       - '.github/workflows/deploy.yml'
   workflow_dispatch:
     inputs:
-      action:
-        description: 'apply = pasang HEAD; rollback = kembalikan ke snapshot deploy_id'
-        required: true
-        type: choice
-        options: [apply, rollback]
-        default: apply
-      snapshot:
-        description: 'deploy_id snapshot yang dipakai untuk rollback (kosongkan jika apply)'
+      ref:
+        description: 'commit/tag yang dipasang (kosongkan untuk memakai commit yang dipilih di UI)'
         required: false
         type: string
         default: ''
 
 permissions:
   contents: read
-  id-token: write
+  # Dibaca oleh gerbang CI di bawah; tanpa ini `gh api` ditolak token workflow.
+  actions: read
 
 concurrency:
   group: deploy-pb
   cancel-in-progress: false
 
 env:
-  PROJECT_ID: config-agentic-ubuntu
-  BUCKET_NAME: pickertime-pb-deploys
-  WIF_PROVIDER: projects/486641216758/locations/global/workloadIdentityPools/github-pool/providers/pickertime-provider
-  SERVICE_ACCOUNT: pickertime-cd@config-agentic-ubuntu.iam.gserviceaccount.com
+  OCI_HOST: "213.35.96.242"
+  OCI_USER: ubuntu
+  DOMAIN: https://api.elarisnoir.my.id
 
 jobs:
   deploy:
-    name: pb_hooks + pb_migrations ke VM
+    name: pb_hooks + pb_migrations ke OCI
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Autentikasi ke GCP lewat WIF
-        id: auth
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         with:
-          workload_identity_provider: ${{ env.WIF_PROVIDER }}
-          service_account: ${{ env.SERVICE_ACCOUNT }}
-          token_format: access_token
-          # Provider mengunci allowedAudiences ke `//iam.googleapis.com/<WIF_PROVIDER>`
-          # (DUA garis). Default action mengirim `https://iam.googleapis.com/<...>` yang
-          # dianggap STS berbeda, jadi audience harus ditulis eksplisit:
-          # //iam.googleapis.com/ agar token GitHub diterima.
-          audience: //iam.googleapis.com/${{ env.WIF_PROVIDER }}
+          # `ref` kosong berarti commit yang memicu run ini (atau yang dipilih operator).
+          ref: ${{ inputs.ref != '' && inputs.ref || github.sha }}
 
-      - name: Terbitkan perintah dan tunggu hasil agen
+      - name: Gerbang CI — tunggu ci.yml pada SHA yang sama
+        # ci.yml juga memicu pada push:main, jadi run yang ditunggu mewakili commit yang
+        # persis sama dengan yang akan naik. Tanpa langkah ini deploy bisa selesai
+        # sementara Type-check masih berjalan, dan langkah merah di CI tidak pernah
+        # menghentikan produksi.
+        #
+        # workflow_dispatch sengaja tidak menunggu: operator yang memasang ulang SHA lama
+        # tahu check-nya mungkin kedaluwarsa, dan dia yang memutuskan.
+        if: github.event_name == 'push'
         env:
-          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
-          ACTION: ${{ inputs.action || 'apply' }}
-          SNAPSHOT: ${{ inputs.snapshot }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ github.sha }}
         run: |
-          if [ "$ACTION" = "rollback" ]; then
-            [ -n "$SNAPSHOT" ] || { echo "rollback butuh input snapshot (deploy_id)"; exit 2; }
-            bash tools/deploy/publish-pb-deploy.sh --apply --rollback "$SNAPSHOT"
-          else
-            bash tools/deploy/publish-pb-deploy.sh --apply
+          ambil_run() {
+            gh api "repos/${{ github.repository }}/actions/workflows/ci.yml/runs?head_sha=$SHA&per_page=100" \
+              --jq '[.workflow_runs[] | select(.head_sha == env.SHA)] | sort_by(.created_at) | last
+                    | "\(.status // "tiada")|\(.conclusion // "-")|\(.html_url // "-")"' | tr -d '"'
+          }
+
+          batas_tunggu=$(( $(date +%s) + 1080 ))
+          batas_daftar=$(( $(date +%s) + 180 ))
+          while :; do
+            baris=$(ambil_run) || baris=""
+            status=$(printf '%s' "$baris" | cut -d'|' -f1)
+            kesimpulan=$(printf '%s' "$baris" | cut -d'|' -f2)
+            url=$(printf '%s' "$baris" | cut -d'|' -f3)
+
+            if [ -z "$baris" ] || [ "$status" = "tiada" ]; then
+              if [ "$(date +%s)" -ge "$batas_daftar" ]; then
+                echo "::error::ci.yml tidak pernah terdaftar untuk SHA $SHA dalam 3 menit — deploy dibatalkan"
+                exit 1
+              fi
+              echo "ci.yml belum terdaftar untuk SHA ini, tunggu…"; sleep 15; continue
+            fi
+
+            if [ "$status" = "completed" ]; then
+              if [ "$kesimpulan" = "success" ]; then
+                echo "CI hijau untuk $SHA: $url"
+                exit 0
+              fi
+              echo "::error::CI '$kesimpulan' untuk $SHA — deploy dibatalkan: $url"
+              exit 1
+            fi
+
+            if [ "$(date +%s)" -ge "$batas_tunggu" ]; then
+              echo "::error::CI belum selesai dalam 18 menit (status: $status) — deploy dibatalkan: $url"
+              exit 1
+            fi
+            echo "CI masih $status ($kesimpulan), tunggu…"; sleep 20
+          done
+
+      - name: Siapkan kunci SSH
+        env:
+          # Lewat env, bukan disisipkan ke dalam tanda kutip di shell: kunci privat itu
+          # multi-baris, dan interpolasi langsung ke `run:` membuat batas kutipnya rapuh.
+          OCI_SSH_KEY: ${{ secrets.OCI_SSH_KEY }}
+        run: |
+          if [ -z "$OCI_SSH_KEY" ]; then
+            echo "::error::secret OCI_SSH_KEY kosong — deploy tidak dijalankan."
+            echo "Kunci yang sama dipakai pipeline portfolio; kunci publiknya ada di"
+            echo "~/.ssh/authorized_keys user $OCI_USER di $OCI_HOST."
+            exit 1
           fi
+          # Runner selalu mulai dari home kosong: ~/.ssh belum ada.
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          umask 077
+          printf '%s\n' "$OCI_SSH_KEY" > ~/.ssh/id_oci_deploy
+          chmod 600 ~/.ssh/id_oci_deploy
+          ssh -i ~/.ssh/id_oci_deploy -o StrictHostKeyChecking=accept-new \
+              -o ConnectTimeout=20 "$OCI_USER@$OCI_HOST" 'echo "ssh ok: $(hostname)"'
+
+      - name: Pasang skrip host
+        # Skrip yang dijalankan di host selalu berasal dari repo, bukan salinan yang
+        # diedit tangan di sana. Dua skrip, karena keduanya bagian dari satu host:
+        # deploy (dipakai langkah berikutnya) dan backup harian (dipakai timer systemd).
+        run: |
+          set -euo pipefail
+          for f in tools/deploy/oci-deploy.sh tools/backup/pickertime-pb-backup-local.sh; do
+            scp -q -i ~/.ssh/id_oci_deploy -o StrictHostKeyChecking=accept-new \
+                "$f" "$OCI_USER@$OCI_HOST:/tmp/$(basename "$f")"
+          done
+          ssh -i ~/.ssh/id_oci_deploy -o StrictHostKeyChecking=accept-new "$OCI_USER@$OCI_HOST" \
+            "sudo -n install -m 750 -o arkan -g arkan /tmp/oci-deploy.sh /home/arkan/pickertime/deploy.sh && \
+             sudo -n install -m 750 -o arkan -g arkan /tmp/pickertime-pb-backup-local.sh /home/arkan/pickertime/backup.sh && \
+             echo 'skrip host terpasang'"
+
+      - name: Deploy ke OCI
+        # Tar dialirkan lewat stdin; deploy.sh membaca arsip itu, bukan menjalankan stdin
+        # sebagai shell (itu yang membuat `bash -s` gagal saat diuji pertama kali).
+        run: |
+          set -o pipefail
+          SHA=$(git rev-parse HEAD)
+          tar czf - pb_hooks pb_migrations | \
+            ssh -i ~/.ssh/id_oci_deploy -o StrictHostKeyChecking=accept-new \
+                -o ConnectTimeout=20 -o ServerAliveInterval=15 \
+                "$OCI_USER@$OCI_HOST" \
+                "sudo -n -H -u arkan bash -c 'cd /home/arkan && /home/arkan/pickertime/deploy.sh $SHA'" \
+            | tee /tmp/deploy.log
+
+      - name: Verifikasi pasca-deploy
+        run: |
+          set -euo pipefail
+          health=$(curl -fsS -m 20 "$DOMAIN/api/health")
+          echo "health => $health"
+          printf '%s' "$health" | grep -q '"code":200'
+
+          # 401 = rute hook terdaftar (butuh token); 404 = hook tidak terbaca server.
+          hook=$(curl -s -o /dev/null -w '%{http_code}' -m 20 -X POST "$DOMAIN/api/ai/gemini" \
+            -H 'Content-Type: application/json' -d '{}')
+          echo "hook /api/ai/gemini => $hook (401 = terpasang)"
+          [ "$hook" = "401" ]
+
+          dashboard=$(curl -s -o /dev/null -w '%{http_code}' -m 20 "$DOMAIN/_/")
+          echo "dashboard => $dashboard"
+          [ "$dashboard" = "200" ]
+
+          echo "deploy lulus verifikasi"
